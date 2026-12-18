@@ -1,0 +1,158 @@
+const CFG = {
+  CL_BASE: "https://app.commslayer.com/api/integration/v1",
+  CHANNEL: "C0BQM080AGM",   // #tmt-escalations
+  CHICHI: "U0A7L9JF8KZ",
+  AGENTS: { Warren: "U0A1L2RNFK9", AJ: "U0A29Q3EF0D", Jesh: "U09KC2PTF5W", Katty: "U09CHNXESG2" },
+  WAIT_MIN: 10,
+  TZ: "America/New_York",
+  MODEL: "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+};
+
+const SYSTEM_PROMPT = `You review a low customer satisfaction rating for a personalized children's book company and tell the support team what to do. Write exactly three short sections in this format:
+*What happened:* one or two sentences, including a short quote of the customer's own words.
+*What went wrong:* one or two sentences. If nothing clearly went wrong, say so.
+*Do now:* 1 to 3 numbered steps. Anything involving goodwill, a refund, or a replacement must say "needs Chichi's OK".
+Rules: US English, plain and direct, no filler, no em dashes. Use only what is in the thread. Do not invent facts.
+Facts: the preview arrives within about 1 hour and the customer has 24 hours to approve or request changes; after that it auto-approves and cannot be stopped. Production takes 3 to 5 business days and shipping takes 3 to 5 business days. Returned packages are destroyed for data privacy, so a returned book is reprinted, usually at 50% off.`;
+
+function prop_(k) { return PropertiesService.getScriptProperties().getProperty(k); }
+
+function cl_(path) {
+  Utilities.sleep(350);
+  const r = UrlFetchApp.fetch(CFG.CL_BASE + path, {
+    headers: { Authorization: "Bearer " + prop_("CL_TOKEN") }, muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) throw new Error("CommsLayer " + r.getResponseCode() + ": " + r.getContentText().slice(0, 200));
+  return JSON.parse(r.getContentText());
+}
+
+function slackPost_(method, payload) {
+  const r = UrlFetchApp.fetch("https://slack.com/api/" + method, {
+    method: "post", contentType: "application/json",
+    headers: { Authorization: "Bearer " + prop_("SLACK_BOT_TOKEN") },
+    payload: JSON.stringify(payload), muteHttpExceptions: true });
+  const j = JSON.parse(r.getContentText());
+  if (!j.ok) throw new Error("Slack " + method + ": " + j.error);
+  return j;
+}
+
+function slackGet_(method, params) {
+  const r = UrlFetchApp.fetch("https://slack.com/api/" + method, {
+    method: "post", headers: { Authorization: "Bearer " + prop_("SLACK_BOT_TOKEN") },
+    payload: params, muteHttpExceptions: true });
+  const j = JSON.parse(r.getContentText());
+  if (!j.ok) throw new Error("Slack " + method + ": " + j.error);
+  return j;
+}
+
+function seenSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return ss.getSheetByName("Seen") || ss.insertSheet("Seen");
+}
+function seenIds_() {
+  const sh = seenSheet_();
+  const last = sh.getLastRow();
+  if (last < 1) return new Set();
+  return new Set(sh.getRange(1, 1, last, 1).getValues().flat().map(String));
+}
+
+function fetchLowCsat_() {
+  const now = new Date();
+  const from = Utilities.formatDate(new Date(now.getTime() - 24 * 3600 * 1000), CFG.TZ, "yyyy-MM-dd");
+  const to = Utilities.formatDate(now, CFG.TZ, "yyyy-MM-dd");
+  const d = cl_(`/reports/csat_responses?from_date=${from}&to_date=${to}&rating%5B%5D=1&rating%5B%5D=2&rating%5B%5D=3&limit=100`);
+  return d.responses || d.payload || d.data || (Array.isArray(d) ? d : []);
+}
+
+function threadLines_(conv) {
+  const d = cl_(`/conversations/${conv.id}/messages`);
+  const msgs = d.payload || d.data || d.messages || (Array.isArray(d) ? d : []);
+  const t = m => new Date(m.created_at).getTime() || Number(m.created_at) * 1000 || 0;
+  return msgs
+    .filter(m => String(m.message_type) !== "activity" && String(m.message_type) !== "2" && (m.content || "").trim())
+    .sort((a, b) => t(a) - t(b))
+    .slice(-12)
+    .map(m => {
+      const who = m.private ? "Internal note"
+        : m.sender_type === "User" ? "Agent"
+        : m.sender_type === "AIAgent" ? "Chrissy" : "Customer";
+      return who + ": " + String(m.content).replace(/\s+/g, " ").slice(0, 500);
+    });
+}
+
+function analyse_(r, lines) {
+  const user = `Rating: ${r.rating} of 5\nCustomer comment: ${r.feedback_message || "none"}\nTopic: ${r.contact_reason ? r.contact_reason.name : "unknown"}\nRated agent: ${r.agent ? r.agent.name : "unknown"}\n\nThread (oldest first):\n${lines.join("\n")}`;
+  const res = UrlFetchApp.fetch(prop_("AI_URL").replace(/\/$/, "") + "/ai?key=" + encodeURIComponent(prop_("AI_KEY")), {
+    method: "post", contentType: "application/json", muteHttpExceptions: true,
+    payload: JSON.stringify({ system: SYSTEM_PROMPT, user: user.slice(0, 6000), max: 450, model: CFG.MODEL }) });
+  if (res.getResponseCode() !== 200) throw new Error("AI " + res.getResponseCode() + ": " + res.getContentText().slice(0, 150));
+  return (JSON.parse(res.getContentText()).text || "").replace(/\u2014/g, ",").replace(/\u2013/g, "-").trim();
+}
+
+function findBotPost_(r) {
+  const created = new Date(r.created_at).getTime() / 1000;
+  const h = slackGet_("conversations.history", { channel: CFG.CHANNEL, oldest: String(created - 120), limit: "100" });
+  const id = String(r.conversation.display_id);
+  return (h.messages || []).find(m => {
+    const s = JSON.stringify(m);
+    return /low csat/i.test(s) && s.indexOf(id) !== -1;
+  }) || null;
+}
+
+function lowCsatAlert() {
+  const seen = seenIds_();
+  const list = fetchLowCsat_()
+    .filter(r => !seen.has(String(r.id)))
+    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+  let posted = 0;
+  for (const r of list) {
+    if (posted >= 5) break;
+    try {
+      const ageMin = (Date.now() - new Date(r.created_at).getTime()) / 60000;
+      const botPost = findBotPost_(r);
+      if (!botPost && ageMin < CFG.WAIT_MIN) continue;   // wait for the CSAT bot's own post
+
+      const analysis = analyse_(r, threadLines_(r.conversation));
+      const tags = [];
+      if (r.agent && r.agent.type === "user" && CFG.AGENTS[r.agent.name]) tags.push(`<@${CFG.AGENTS[r.agent.name]}>`);
+      tags.push(`<@${CFG.CHICHI}>`);
+      const who = r.contact && r.contact.name ? ", " + r.contact.name : "";
+      const head = `${tags.join(" ")} *Low CSAT ${r.rating}/5* on <${r.conversation.url}|#${r.conversation.display_id}>${who}. Rated agent: ${r.agent ? r.agent.name : "unknown"}.`;
+      const comment = r.feedback_message ? `\nCustomer comment: "${r.feedback_message}"` : "\nNo written comment.";
+      const payload = { channel: CFG.CHANNEL, text: head + comment + "\n\n" + analysis, unfurl_links: false };
+      if (botPost) payload.thread_ts = botPost.thread_ts || botPost.ts;
+      slackPost_("chat.postMessage", payload);
+      seenSheet_().appendRow([r.id, r.conversation.display_id, new Date()]);
+      posted++;
+    } catch (e) {
+      console.error("Rating " + r.id + ": " + e.message);
+    }
+  }
+}
+
+// Run once before turning on the timer, so old ratings are not all posted at once
+function primeSeen() {
+  const seen = seenIds_();
+  fetchLowCsat_().forEach(r => {
+    if (!seen.has(String(r.id))) seenSheet_().appendRow([r.id, r.conversation.display_id, "primed"]);
+  });
+}
+
+// Shows what CommsLayer returns, in View > Logs
+function testCsat() {
+  const list = fetchLowCsat_();
+  console.log("Low ratings in the last day: " + list.length);
+  if (list.length) {
+    console.log(JSON.stringify(list[0]).slice(0, 1200));
+    console.log(threadLines_(list[0].conversation).join("\n").slice(0, 1500));
+  }
+}
+
+function installTimer() {
+  removeTimers();
+  ScriptApp.newTrigger("lowCsatAlert").timeBased().everyMinutes(10).create();
+}
+function removeTimers() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === "lowCsatAlert") ScriptApp.deleteTrigger(t);
+  });
+}
